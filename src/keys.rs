@@ -1,7 +1,10 @@
 //! 按键名称映射、触发键解析、替换序列解析与发送
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
 
 pub const MOD_CTRL: u32 = 1;
 pub const MOD_ALT: u32 = 2;
@@ -364,9 +367,74 @@ fn send_char(c: char) {
     send(&v);
 }
 
+/// 移动鼠标到指定坐标
+pub fn move_to(x: i32, y: i32) {
+    unsafe {
+        let _ = SetCursorPos(x, y);
+    }
+}
+
+/// 获取当前鼠标坐标
+pub fn get_pos() -> (i32, i32) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    (pt.x, pt.y)
+}
+
+fn mouse_input(flags: MOUSE_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: 0,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+/// 鼠标单击：right=false 左键，true 右键
+pub fn mouse_click(right: bool, stop: &AtomicBool) {
+    let (down, up) = if right {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+    send(&[mouse_input(down)]);
+    sleep_stop(30, stop);
+    send(&[mouse_input(up)]);
+}
+
+/// 获取当前鼠标位置的像素颜色，返回 "#RRGGBB"
+pub fn get_pos_color() -> String {
+    unsafe {
+        let hdc = GetDC(None);
+        if hdc.0.is_null() {
+            return String::new();
+        }
+        let (x, y) = get_pos();
+        let c = GetPixel(hdc, x, y);
+        ReleaseDC(None, hdc);
+        if c.0 == 0xFFFF_FFFF {
+            return String::new();
+        }
+        format!(
+            "#{:02X}{:02X}{:02X}",
+            c.0 & 0xFF,
+            (c.0 >> 8) & 0xFF,
+            (c.0 >> 16) & 0xFF
+        )
+    }
+}
+
 /// 可被中止的延时；返回 true 表示完整等待结束，false 表示被终止
-pub fn sleep_stop(ms: u64, stop: &AtomicBool) -> bool {
-    let mut left = ms;
+pub fn sleep_stop(ms: u64, stop: &AtomicBool) -> bool {    let mut left = ms;
     while left > 0 {
         if stop.load(Ordering::Relaxed) {
             return false;

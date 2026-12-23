@@ -156,12 +156,11 @@ fn handle_key(vk: u16, down: bool) -> bool {
         }
     }
 
-    // 捕获模式：吞掉全部键盘事件，等待第一个非修饰键
+    // 捕获模式：吞掉全部键盘事件，持续把最新按键写入捕获结果（直到界面失焦结束）
     if s.capturing.load(Ordering::Relaxed) {
         if down && keys::modifier_bit(vk).is_none() {
             let mods = s.mods.load(Ordering::Relaxed) & keys::ALL_MODS;
             *s.captured.lock().unwrap() = Some(keys::capture_key_name(vk, mods));
-            s.capturing.store(false, Ordering::Relaxed);
         }
         return true;
     }
@@ -208,19 +207,18 @@ fn handle_mouse(msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
         return false;
     }
 
-    // 捕获模式：落在本程序窗口上的鼠标事件放行（方便点“取消”等按钮）
+    // 捕获模式：落在本程序窗口上的鼠标事件放行（方便点击其他控件结束感应），
+    // 其余鼠标按键/滚轮持续更新为最新捕获结果
     if s.capturing.load(Ordering::Relaxed) {
         if is_own_window(ms.pt) {
             return false;
         }
         if let Some(b) = btn {
             *s.captured.lock().unwrap() = Some(keys::mouse_name(b).to_string());
-            s.capturing.store(false, Ordering::Relaxed);
             return true;
         }
         if let Some(w) = wheel {
             *s.captured.lock().unwrap() = Some(if w > 0 { "Wheel Up" } else { "Wheel Down" }.to_string());
-            s.capturing.store(false, Ordering::Relaxed);
             return true;
         }
         return false;

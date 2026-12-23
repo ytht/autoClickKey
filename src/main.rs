@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod hook;
+mod icon;
 mod keys;
 mod script;
 mod worker;
@@ -73,11 +74,14 @@ impl App {
     }
 
     fn cancel_capture(&mut self) {
-        shared().capturing.store(false, Ordering::Relaxed);
+        let s = shared();
+        s.capturing.store(false, Ordering::Relaxed);
+        *s.captured.lock().unwrap() = None;
         self.capture_target = None;
     }
 }
 
+/// 感应输入框：点击激活后持续把最新按键/鼠标事件作为内容，点击本窗口其他位置结束
 fn capture_field(
     ui: &mut egui::Ui,
     capturing: Option<CaptureTarget>,
@@ -89,27 +93,22 @@ fn capture_field(
     want_cancel: &mut bool,
 ) {
     ui.horizontal(|ui| {
-        if ui
-            .add_enabled(
-                capturing.is_none(),
-                egui::TextEdit::singleline(text)
-                    .desired_width(240.0)
-                    .hint_text(hint),
-            )
-            .changed()
-        {
+        let resp = ui.add(
+            egui::TextEdit::singleline(text)
+                .desired_width(260.0)
+                .hint_text(hint),
+        );
+        if resp.changed() {
             *changed = true;
         }
         if capturing == Some(target) {
-            ui.spinner();
-            ui.label("感应中…请按键，或点击窗口外鼠标");
-            if ui.button("取消").clicked() {
+            if resp.has_focus() {
+                ui.spinner();
+                ui.label("感应中…按任意键/点击鼠标，点击本窗口其他位置结束");
+            } else {
                 *want_cancel = true;
             }
-        } else if ui
-            .add_enabled(capturing.is_none(), egui::Button::new("感应"))
-            .clicked()
-        {
+        } else if resp.has_focus() {
             *want_capture = Some(target);
         }
     });
@@ -128,22 +127,34 @@ impl eframe::App for App {
                 self.rules.len(),
                 self.data_path.display()
             ));
-            self.push_log("提示：点击「感应」后按任意键或点击鼠标即可录入。".to_string());
+            self.push_log("提示：点击第一栏或第五栏输入框即可开始感应，随后按键/点击鼠标，最后输入即为内容。".to_string());
         }
 
-        // 捕获结果
-        if self.capture_target.is_some() {
+        // 捕获结果（感应中持续更新为最新输入）
+        if let Some(target) = self.capture_target {
             let cap = shared().captured.lock().unwrap().take();
             if let Some(name) = cap {
-                let target = self.capture_target.take().unwrap();
+                let mut changed = false;
                 if let Some(rule) = self.rules.get_mut(self.selected) {
                     match target {
-                        CaptureTarget::Trigger => rule.trigger = name.clone(),
-                        CaptureTarget::StopKey => rule.stop_key = name.clone(),
+                        CaptureTarget::Trigger => {
+                            if rule.trigger != name {
+                                rule.trigger = name.clone();
+                                changed = true;
+                            }
+                        }
+                        CaptureTarget::StopKey => {
+                            if rule.stop_key != name {
+                                rule.stop_key = name.clone();
+                                changed = true;
+                            }
+                        }
                     }
-                    self.push_log(format!("已感应按键：{}", name));
                 }
-                self.sync();
+                if changed {
+                    self.push_log(format!("已感应按键：{}", name));
+                    self.sync();
+                }
             }
             ctx.request_repaint_after(Duration::from_millis(30));
         }
@@ -175,6 +186,11 @@ impl eframe::App for App {
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.heading("AutoClickKey");
+                ui.label(
+                    egui::RichText::new(concat!("v", env!("CARGO_PKG_VERSION")))
+                        .weak()
+                        .small(),
+                );
                 ui.separator();
                 let mut active = self.global_active;
                 if ui.checkbox(&mut active, "启用").changed() {
@@ -302,7 +318,7 @@ impl eframe::App for App {
                             capturing,
                             CaptureTarget::Trigger,
                             &mut rule.trigger,
-                            "如 F1 / Ctrl+Q / Mouse Left",
+                            "点击后按键感应，如 F1 / Ctrl+Q / Mouse Left",
                             &mut changed,
                             &mut want_capture,
                             &mut want_cancel,
@@ -354,7 +370,7 @@ impl eframe::App for App {
                             capturing,
                             CaptureTarget::StopKey,
                             &mut rule.stop_key,
-                            "如 F12 / Ctrl+F12 / Mouse Middle",
+                            "点击后按键感应，如 F12 / Ctrl+F12 / Mouse Middle",
                             &mut changed,
                             &mut want_capture,
                             &mut want_cancel,
@@ -375,11 +391,11 @@ impl eframe::App for App {
                     });
             }
 
-            if let Some(t) = want_capture {
-                self.start_capture(t);
-            }
             if want_cancel {
                 self.cancel_capture();
+            }
+            if let Some(t) = want_capture {
+                self.start_capture(t);
             }
             if changed {
                 self.sync();
@@ -476,7 +492,8 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([780.0, 560.0])
-            .with_min_inner_size([600.0, 420.0]),
+            .with_min_inner_size([600.0, 420.0])
+            .with_icon(std::sync::Arc::new(icon::make_icon(64))),
         ..Default::default()
     };
     eframe::run_native(
