@@ -19,3 +19,7 @@ a.delay(200);
 a.leftClick();                  // 左键单击
 a.delay(200);
 a.rightClick();                 // 右键单击
+
+// 3) 键组里也能写鼠标动作（第二栏同样支持）：
+//    a.sendKey("~100{MoveTo:500,300}{LClick}")  // 移动到 (500,300) 后左键单击
+//    a.sendKey("{RClick}")                      // 右键单击

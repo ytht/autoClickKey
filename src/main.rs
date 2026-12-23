@@ -316,12 +316,12 @@ impl eframe::App for App {
                         );
                         ui.add_space(10.0);
 
-                        ui.label("② 替换的键组（^M、^[[A 等；~n 表示延时 n 毫秒）");
+                        ui.label("② 替换的键组（^M、^[[A 等；~n 延时；鼠标 {LClick} {RClick} {MoveTo:x,y}）");
                         if ui
                             .add(
                                 egui::TextEdit::singleline(&mut rule.replace)
                                     .desired_width(f32::INFINITY)
-                                    .hint_text("如 ^M~500^[[A"),
+                                    .hint_text("如 ^M~500^[[A 或 ~100{MoveTo:500,300}{LClick}"),
                             )
                             .changed()
                         {

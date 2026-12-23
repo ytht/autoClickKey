@@ -226,6 +226,10 @@ pub enum Op {
     Delay(u64),
     Key { vk: u16, ctrl: bool, shift: bool, alt: bool },
     Char(char),
+    /// 鼠标单击：right=false 左键，true 右键
+    MouseClick(bool),
+    /// 鼠标移动到指定坐标
+    MoveTo(i32, i32),
 }
 
 fn plain_key(vk: u16) -> Op {
@@ -252,7 +256,26 @@ fn control_op(c: char) -> Op {
     }
 }
 
-/// 解析替换键组：^M、^[[A 等控制写法，~n 表示延时 n 毫秒
+/// 解析花括号鼠标动作块：{LClick} / {RClick} / {MoveTo:x,y}
+fn parse_brace(inner: &str) -> Option<Op> {
+    let t = inner.trim();
+    if t.eq_ignore_ascii_case("lclick") {
+        return Some(Op::MouseClick(false));
+    }
+    if t.eq_ignore_ascii_case("rclick") {
+        return Some(Op::MouseClick(true));
+    }
+    let low = t.to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("moveto:") {
+        let (xs, ys) = rest.split_once(',')?;
+        let x: i32 = xs.trim().parse().ok()?;
+        let y: i32 = ys.trim().parse().ok()?;
+        return Some(Op::MoveTo(x, y));
+    }
+    None
+}
+
+/// 解析替换键组：^M、^[[A 等控制写法，~n 表示延时 n 毫秒，{LClick}/{RClick}/{MoveTo:x,y} 为鼠标动作
 pub fn parse_sequence(s: &str) -> Vec<Op> {
     let chars: Vec<char> = s.chars().collect();
     let mut ops = Vec::new();
@@ -278,6 +301,22 @@ pub fn parse_sequence(s: &str) -> Vec<Op> {
             ops.push(control_op(chars[i + 1]));
             i += 2;
             continue;
+        }
+        if c == '{' {
+            if let Some(rel) = chars[i + 1..].iter().position(|&ch| ch == '}') {
+                let end = i + 1 + rel;
+                let inner: String = chars[i + 1..end].iter().collect();
+                if let Some(op) = parse_brace(&inner) {
+                    ops.push(op);
+                } else {
+                    // 未知块：按字面输出
+                    for ch in &chars[i..=end] {
+                        ops.push(Op::Char(*ch));
+                    }
+                }
+                i = end + 1;
+                continue;
+            }
         }
         match c {
             '\t' => ops.push(plain_key(0x09)),
@@ -461,6 +500,8 @@ pub fn execute(ops: &[Op], stop: &AtomicBool) -> bool {
             }
             Op::Key { vk, ctrl, shift, alt } => send_combo(*vk, *ctrl, *shift, *alt),
             Op::Char(c) => send_char(*c),
+            Op::MouseClick(right) => mouse_click(*right, stop),
+            Op::MoveTo(x, y) => move_to(*x, *y),
         }
         if !sleep_stop(2, stop) {
             return false;
@@ -490,6 +531,50 @@ mod tests {
         assert_eq!(parse_sequence("^I"), vec![plain_key(0x09)]);
         assert_eq!(parse_sequence("~~"), vec![Op::Char('~'), Op::Char('~')]);
         assert_eq!(parse_sequence("~abc"), vec![Op::Char('~'), Op::Char('a'), Op::Char('b'), Op::Char('c')]);
+    }
+
+    #[test]
+    fn test_mouse_ops() {
+        let ops = parse_sequence("{LClick}~50{MoveTo:500,300}{RClick}");
+        assert_eq!(
+            ops,
+            vec![
+                Op::MouseClick(false),
+                Op::Delay(50),
+                Op::MoveTo(500, 300),
+                Op::MouseClick(true),
+            ]
+        );
+        // 大小写不敏感与空格容错
+        assert_eq!(parse_sequence("{lclick}"), vec![Op::MouseClick(false)]);
+        assert_eq!(parse_sequence("{RClick}"), vec![Op::MouseClick(true)]);
+        assert_eq!(parse_sequence("{MoveTo: 10 , -20 }"), vec![Op::MoveTo(10, -20)]);
+        // 未知块按字面输出，未闭合的 { 当普通字符
+        assert_eq!(
+            parse_sequence("{foo}"),
+            vec![Op::Char('{'), Op::Char('f'), Op::Char('o'), Op::Char('o'), Op::Char('}')]
+        );
+        assert_eq!(
+            parse_sequence("{abc"),
+            vec![Op::Char('{'), Op::Char('a'), Op::Char('b'), Op::Char('c')]
+        );
+        assert_eq!(
+            parse_sequence("{MoveTo:abc}"),
+            vec![
+                Op::Char('{'),
+                Op::Char('M'),
+                Op::Char('o'),
+                Op::Char('v'),
+                Op::Char('e'),
+                Op::Char('T'),
+                Op::Char('o'),
+                Op::Char(':'),
+                Op::Char('a'),
+                Op::Char('b'),
+                Op::Char('c'),
+                Op::Char('}'),
+            ]
+        );
     }
 
     #[test]
