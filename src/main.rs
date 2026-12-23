@@ -1,0 +1,487 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod hook;
+mod keys;
+mod script;
+mod worker;
+
+use eframe::egui;
+use hook::{CompiledRule, Rule, shared};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+use worker::UiMsg;
+
+#[derive(Clone, Copy, PartialEq)]
+enum CaptureTarget {
+    Trigger,
+    StopKey,
+}
+
+struct App {
+    rules: Vec<Rule>,
+    selected: usize,
+    capture_target: Option<CaptureTarget>,
+    log: Vec<String>,
+    status: String,
+    ui_rx: Receiver<UiMsg>,
+    global_active: bool,
+    next_id: u64,
+    data_path: PathBuf,
+    init_done: bool,
+}
+
+impl App {
+    fn save(&self) {
+        if let Ok(json) = serde_json::to_string_pretty(&self.rules) {
+            let _ = std::fs::write(&self.data_path, json);
+        }
+    }
+
+    /// 把当前规则同步给钩子线程/执行线程，并落盘
+    fn sync(&mut self) {
+        let s = shared();
+        *s.rules.lock().unwrap() = self.rules.clone();
+        let compiled: Vec<CompiledRule> = self
+            .rules
+            .iter()
+            .filter(|r| r.enabled)
+            .filter_map(|r| {
+                let trigger = keys::parse_trigger(&r.trigger)?;
+                let stop = keys::parse_trigger(&r.stop_key);
+                Some(CompiledRule { id: r.id, trigger, stop })
+            })
+            .collect();
+        *s.compiled.lock().unwrap() = compiled;
+        self.save();
+    }
+
+    fn push_log(&mut self, line: String) {
+        self.log.push(line);
+        if self.log.len() > 300 {
+            let cut = self.log.len() - 300;
+            self.log.drain(0..cut);
+        }
+    }
+
+    fn start_capture(&mut self, target: CaptureTarget) {
+        let s = shared();
+        *s.captured.lock().unwrap() = None;
+        s.capturing.store(true, Ordering::Relaxed);
+        self.capture_target = Some(target);
+    }
+
+    fn cancel_capture(&mut self) {
+        shared().capturing.store(false, Ordering::Relaxed);
+        self.capture_target = None;
+    }
+}
+
+fn capture_field(
+    ui: &mut egui::Ui,
+    capturing: Option<CaptureTarget>,
+    target: CaptureTarget,
+    text: &mut String,
+    hint: &str,
+    changed: &mut bool,
+    want_capture: &mut Option<CaptureTarget>,
+    want_cancel: &mut bool,
+) {
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(
+                capturing.is_none(),
+                egui::TextEdit::singleline(text)
+                    .desired_width(240.0)
+                    .hint_text(hint),
+            )
+            .changed()
+        {
+            *changed = true;
+        }
+        if capturing == Some(target) {
+            ui.spinner();
+            ui.label("感应中…请按键，或点击窗口外鼠标");
+            if ui.button("取消").clicked() {
+                *want_cancel = true;
+            }
+        } else if ui
+            .add_enabled(capturing.is_none(), egui::Button::new("感应"))
+            .clicked()
+        {
+            *want_capture = Some(target);
+        }
+    });
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.init_done {
+            self.init_done = true;
+            setup_fonts(ctx);
+            if let Some(err) = shared().hook_error.lock().unwrap().clone() {
+                self.push_log(format!("✘ {}", err));
+            }
+            self.push_log(format!(
+                "已加载 {} 条规则，数据文件：{}",
+                self.rules.len(),
+                self.data_path.display()
+            ));
+            self.push_log("提示：点击「感应」后按任意键或点击鼠标即可录入。".to_string());
+        }
+
+        // 捕获结果
+        if self.capture_target.is_some() {
+            let cap = shared().captured.lock().unwrap().take();
+            if let Some(name) = cap {
+                let target = self.capture_target.take().unwrap();
+                if let Some(rule) = self.rules.get_mut(self.selected) {
+                    match target {
+                        CaptureTarget::Trigger => rule.trigger = name.clone(),
+                        CaptureTarget::StopKey => rule.stop_key = name.clone(),
+                    }
+                    self.push_log(format!("已感应按键：{}", name));
+                }
+                self.sync();
+            }
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+
+        // worker 消息
+        while let Ok(msg) = self.ui_rx.try_recv() {
+            match msg {
+                UiMsg::Started { desc } => {
+                    self.status = format!("运行中：{}", desc);
+                    self.push_log(format!("▶ 开始执行：{}", desc));
+                }
+                UiMsg::Finished { ok, msg } => {
+                    self.status = "就绪".to_string();
+                    if ok {
+                        if msg.is_empty() {
+                            self.push_log("✔ 执行完成".to_string());
+                        } else {
+                            self.push_log(format!("■ {}", msg));
+                        }
+                    } else {
+                        self.push_log(format!("✘ 执行失败：{}", msg));
+                    }
+                }
+            }
+        }
+
+        // 顶部栏
+        egui::TopBottomPanel::top("top").show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("AutoClickKey");
+                ui.separator();
+                let mut active = self.global_active;
+                if ui.checkbox(&mut active, "启用").changed() {
+                    self.global_active = active;
+                    shared().active.store(active, Ordering::Relaxed);
+                }
+                ui.separator();
+                ui.label(&self.status);
+            });
+            ui.add_space(4.0);
+        });
+
+        // 底部日志
+        egui::TopBottomPanel::bottom("log")
+            .resizable(true)
+            .default_height(120.0)
+            .show(ctx, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.strong("日志");
+                    if ui.small_button("清空").clicked() {
+                        self.log.clear();
+                    }
+                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &self.log {
+                            ui.label(egui::RichText::new(line).monospace().small());
+                        }
+                    });
+            });
+
+        // 左侧规则列表
+        let mut new_rule = false;
+        let mut delete_rule = false;
+        egui::SidePanel::left("list")
+            .resizable(false)
+            .exact_width(210.0)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.button("＋ 新建").clicked() {
+                        new_rule = true;
+                    }
+                    if ui.button("删除").clicked() {
+                        delete_rule = true;
+                    }
+                });
+                ui.separator();
+                let selected = self.selected;
+                let mut clicked = None;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (i, r) in self.rules.iter().enumerate() {
+                            let mark = if r.enabled { "●" } else { "○" };
+                            let name = if r.trigger.trim().is_empty() {
+                                "(未设置)".to_string()
+                            } else {
+                                r.trigger.trim().to_string()
+                            };
+                            let label = format!("{} {}", mark, name);
+                            if ui.selectable_label(selected == i, label).clicked() {
+                                clicked = Some(i);
+                            }
+                        }
+                    });
+                if let Some(i) = clicked {
+                    self.selected = i;
+                }
+            });
+
+        if new_rule {
+            let id = self.next_id;
+            self.next_id += 1;
+            self.rules.push(Rule {
+                id,
+                trigger: String::new(),
+                replace: String::new(),
+                script: String::new(),
+                count: "1".to_string(),
+                stop_key: String::new(),
+                enabled: true,
+            });
+            self.selected = self.rules.len() - 1;
+            self.sync();
+            self.push_log(format!("新建规则 #{}", id));
+        }
+        if delete_rule && !self.rules.is_empty() {
+            self.cancel_capture();
+            let removed = self.rules.remove(self.selected);
+            if self.selected >= self.rules.len() && self.selected > 0 {
+                self.selected = self.rules.len() - 1;
+            }
+            self.sync();
+            self.push_log(format!("删除规则 #{}", removed.id));
+        }
+
+        // 中间编辑区（五栏）
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.rules.is_empty() {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label("点击左侧「＋ 新建」添加一条规则");
+                });
+                return;
+            }
+            let idx = self.selected.min(self.rules.len() - 1);
+            let capturing = self.capture_target;
+            let mut changed = false;
+            let mut want_capture: Option<CaptureTarget> = None;
+            let mut want_cancel = false;
+
+            {
+                let rule = &mut self.rules[idx];
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.label("① 被替换的键（按键/鼠标自动感应）");
+                        capture_field(
+                            ui,
+                            capturing,
+                            CaptureTarget::Trigger,
+                            &mut rule.trigger,
+                            "如 F1 / Ctrl+Q / Mouse Left",
+                            &mut changed,
+                            &mut want_capture,
+                            &mut want_cancel,
+                        );
+                        ui.add_space(10.0);
+
+                        ui.label("② 替换的键组（^M、^[[A 等；~n 表示延时 n 毫秒）");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut rule.replace)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("如 ^M~500^[[A"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+
+                        ui.label("③ 脚本路径（支持 JS，内置 AutoClickKey 的 sendKey / delay；非空时忽略第二栏）");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut rule.script)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("如 C:\\scripts\\demo.js"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+
+                        ui.label("④ 执行次数（0 表示无限，直到按终止键）");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut rule.count)
+                                    .desired_width(80.0)
+                                    .hint_text("1"),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.add_space(10.0);
+
+                        ui.label("⑤ 终止快捷键（自动感应，多条规则可共用同一个）");
+                        capture_field(
+                            ui,
+                            capturing,
+                            CaptureTarget::StopKey,
+                            &mut rule.stop_key,
+                            "如 F12 / Ctrl+F12 / Mouse Middle",
+                            &mut changed,
+                            &mut want_capture,
+                            &mut want_cancel,
+                        );
+                        ui.add_space(10.0);
+
+                        if ui.checkbox(&mut rule.enabled, "启用该规则").changed() {
+                            changed = true;
+                        }
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "脚本示例：const a = new AutoClickKey(); a.sendKey(\"^M\"); a.delay(500);",
+                            )
+                            .weak()
+                            .small(),
+                        );
+                    });
+            }
+
+            if let Some(t) = want_capture {
+                self.start_capture(t);
+            }
+            if want_cancel {
+                self.cancel_capture();
+            }
+            if changed {
+                self.sync();
+            }
+        });
+
+        if self.capture_target.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(30));
+        }
+    }
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    for path in [
+        "C:/Windows/Fonts/msyh.ttc",
+        "C:/Windows/Fonts/simhei.ttf",
+        "C:/Windows/Fonts/simsun.ttc",
+    ] {
+        if let Ok(data) = std::fs::read(path) {
+            fonts.font_data.insert(
+                "cjk".to_owned(),
+                std::sync::Arc::new(egui::FontData::from_owned(data)),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "cjk".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("cjk".to_owned());
+            break;
+        }
+    }
+    ctx.set_fonts(fonts);
+}
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|p| p.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn load_rules(path: &PathBuf) -> Vec<Rule> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<Rule>>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn main() -> eframe::Result {
+    let s = shared();
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<u64>();
+    *s.job_tx.lock().unwrap() = Some(job_tx);
+    let (ui_tx, ui_rx) = std::sync::mpsc::channel::<UiMsg>();
+    *s.ui_tx.lock().unwrap() = Some(ui_tx);
+
+    worker::start(job_rx);
+    hook::start_hooks();
+
+    let data_path = exe_dir().join("rules.json");
+    let mut rules = load_rules(&data_path);
+    if rules.is_empty() {
+        rules.push(Rule {
+            id: 1,
+            trigger: String::new(),
+            replace: String::new(),
+            script: String::new(),
+            count: "1".to_string(),
+            stop_key: String::new(),
+            enabled: true,
+        });
+    }
+    let next_id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+
+    let mut app = App {
+        rules,
+        selected: 0,
+        capture_target: None,
+        log: Vec::new(),
+        status: "就绪".to_string(),
+        ui_rx,
+        global_active: true,
+        next_id,
+        data_path,
+        init_done: false,
+    };
+    app.sync();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([780.0, 560.0])
+            .with_min_inner_size([600.0, 420.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "AutoClickKey",
+        options,
+        Box::new(|_cc| Ok(Box::new(app))),
+    )
+}
