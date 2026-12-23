@@ -29,14 +29,15 @@ jobs:
           name: auto_click_key-windows
           path: target/release/auto_click_key.exe
 
-      - name: Create version tag
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           VERSION=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')
           TAG="v${VERSION}"
-          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "Tag ${TAG} already exists, skipping."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" target/release/auto_click_key.exe --clobber
           else
-            git tag "${TAG}"
-            git push origin "${TAG}"
+            gh release create "$TAG" target/release/auto_click_key.exe --title "$TAG" --generate-notes
           fi
