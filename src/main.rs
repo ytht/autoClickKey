@@ -102,10 +102,7 @@ fn capture_field(
             *changed = true;
         }
         if capturing == Some(target) {
-            if resp.has_focus() {
-                ui.spinner();
-                ui.label("感应中…按任意键/点击鼠标，点击本窗口其他位置结束");
-            } else {
+            if !resp.has_focus() {
                 *want_cancel = true;
             }
         } else if resp.has_focus() {
@@ -339,16 +336,28 @@ impl eframe::App for App {
                         ui.add_space(10.0);
 
                         ui.label("③ 脚本路径（支持 JS，内置 AutoClickKey 的 sendKey / delay；非空时忽略第二栏）");
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut rule.script)
-                                    .desired_width(f32::INFINITY)
-                                    .hint_text("如 C:\\scripts\\demo.js"),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
+                        ui.horizontal(|ui| {
+                            let width = (ui.available_width() - 76.0).max(120.0);
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut rule.script)
+                                        .desired_width(width)
+                                        .hint_text("如 C:\\scripts\\demo.js"),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui.button("浏览…").clicked() {
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .add_filter("JS 脚本", &["js"])
+                                    .pick_file()
+                                {
+                                    rule.script = path.display().to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
                         ui.add_space(10.0);
 
                         ui.label("④ 执行次数（0 表示无限，直到按终止键）");
@@ -450,7 +459,37 @@ fn load_rules(path: &PathBuf) -> Vec<Rule> {
         .unwrap_or_default()
 }
 
+/// 单实例检查：已有实例时弹窗提示并返回 false
+fn ensure_single_instance() -> bool {
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    use windows::core::w;
+    unsafe {
+        match CreateMutexW(None, false, w!("Local\\AutoClickKey_SingleInstance")) {
+            Ok(handle) => {
+                if GetLastError() == ERROR_ALREADY_EXISTS {
+                    MessageBoxW(
+                        None,
+                        w!("AutoClickKey 已在运行，请勿重复启动。"),
+                        w!("AutoClickKey"),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                    return false;
+                }
+                // 句柄随进程存活，进程退出时由系统自动释放（HANDLE 无 Drop，不会提前关闭）
+                let _ = handle;
+                true
+            }
+            Err(_) => true,
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    if !ensure_single_instance() {
+        return Ok(());
+    }
     let s = shared();
     let (job_tx, job_rx) = std::sync::mpsc::channel::<u64>();
     *s.job_tx.lock().unwrap() = Some(job_tx);

@@ -2,3 +2,5 @@
 /rules.json
 /.workbuddy/
 /.workbuddy-ai/
+/scripts/*
+!/scripts/demo.js
