@@ -8,6 +8,7 @@ mod worker;
 
 use eframe::egui;
 use hook::{CompiledRule, Rule, shared};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::Receiver;
@@ -24,7 +25,6 @@ struct App {
     rules: Vec<Rule>,
     selected: usize,
     capture_target: Option<CaptureTarget>,
-    log: Vec<String>,
     status: String,
     ui_rx: Receiver<UiMsg>,
     global_active: bool,
@@ -59,11 +59,7 @@ impl App {
     }
 
     fn push_log(&mut self, line: String) {
-        self.log.push(line);
-        if self.log.len() > 300 {
-            let cut = self.log.len() - 300;
-            self.log.drain(0..cut);
-        }
+        log_line(&line);
     }
 
     fn start_capture(&mut self, target: CaptureTarget) {
@@ -125,6 +121,7 @@ impl eframe::App for App {
                 self.data_path.display()
             ));
             self.push_log("提示：点击第一栏或第五栏输入框即可开始感应，随后按键/点击鼠标，最后输入即为内容。".to_string());
+            self.status = "就绪".to_string();
         }
 
         // 捕获结果（感应中持续更新为最新输入）
@@ -164,14 +161,16 @@ impl eframe::App for App {
                     self.push_log(format!("▶ 开始执行：{}", desc));
                 }
                 UiMsg::Finished { ok, msg } => {
-                    self.status = "就绪".to_string();
                     if ok {
                         if msg.is_empty() {
+                            self.status = "就绪（执行完成）".to_string();
                             self.push_log("✔ 执行完成".to_string());
                         } else {
+                            self.status = format!("就绪（{}）", msg);
                             self.push_log(format!("■ {}", msg));
                         }
                     } else {
+                        self.status = format!("执行失败：{}", msg);
                         self.push_log(format!("✘ 执行失败：{}", msg));
                     }
                 }
@@ -194,33 +193,28 @@ impl eframe::App for App {
                     self.global_active = active;
                     shared().active.store(active, Ordering::Relaxed);
                 }
-                ui.separator();
-                ui.label(&self.status);
             });
             ui.add_space(4.0);
         });
 
-        // 底部日志
-        egui::TopBottomPanel::bottom("log")
-            .resizable(true)
-            .default_height(120.0)
-            .show(ctx, |ui| {
-                ui.add_space(2.0);
-                ui.horizontal(|ui| {
-                    ui.strong("日志");
-                    if ui.small_button("清空").clicked() {
-                        self.log.clear();
-                    }
+        // 底部单行状态栏
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "日志：{}",
+                            self.data_path.with_file_name("log.txt").display()
+                        ))
+                        .weak()
+                        .small(),
+                    );
                 });
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .stick_to_bottom(true)
-                    .show(ui, |ui| {
-                        for line in &self.log {
-                            ui.label(egui::RichText::new(line).monospace().small());
-                        }
-                    });
             });
+            ui.add_space(3.0);
+        });
 
         // 左侧规则列表
         let mut new_rule = false;
@@ -452,6 +446,29 @@ fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// 追加一行日志到 exe 同目录的 log.txt，超过 2MB 轮转为 log.old.txt
+fn log_line(line: &str) {
+    use windows::Win32::System::SystemInformation::GetLocalTime;
+    let t = unsafe { GetLocalTime() };
+    let ts = format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond
+    );
+    let path = exe_dir().join("log.txt");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 2 * 1024 * 1024 {
+            let _ = std::fs::rename(&path, exe_dir().join("log.old.txt"));
+        }
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "[{}] {}", ts, line);
+    }
+}
+
 fn load_rules(path: &PathBuf) -> Vec<Rule> {
     std::fs::read_to_string(path)
         .ok()
@@ -518,7 +535,6 @@ fn main() -> eframe::Result {
         rules,
         selected: 0,
         capture_target: None,
-        log: Vec::new(),
         status: "就绪".to_string(),
         ui_rx,
         global_active: true,
