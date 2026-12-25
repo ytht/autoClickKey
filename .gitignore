@@ -1,5 +1,6 @@
 /target
 /rules.json
+/settings.json
 /.workbuddy/
 /.workbuddy-ai/
 /scripts/*

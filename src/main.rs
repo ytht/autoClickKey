@@ -4,6 +4,7 @@ mod hook;
 mod icon;
 mod keys;
 mod script;
+mod sys;
 mod worker;
 
 use eframe::egui;
@@ -11,14 +12,22 @@ use hook::{CompiledRule, Rule, shared};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
+use sys::{Settings, TrayMsg};
 use worker::UiMsg;
 
 #[derive(Clone, Copy, PartialEq)]
 enum CaptureTarget {
     Trigger,
     StopKey,
+}
+
+/// 检查更新状态
+enum UpdateState {
+    Idle,
+    Checking,
+    Done(Result<String, String>),
 }
 
 struct App {
@@ -31,6 +40,17 @@ struct App {
     next_id: u64,
     data_path: PathBuf,
     init_done: bool,
+    settings: Settings,
+    settings_path: PathBuf,
+    show_settings: bool,
+    show_about: bool,
+    _tray: Option<tray_icon::TrayIcon>,
+    tray_rx: Receiver<TrayMsg>,
+    update_state: UpdateState,
+    update_tx: Sender<Result<String, String>>,
+    update_rx: Receiver<Result<String, String>>,
+    hidden_to_tray: bool,
+    quitting: bool,
 }
 
 impl App {
@@ -124,6 +144,39 @@ impl eframe::App for App {
             self.status = "就绪".to_string();
         }
 
+        // 关闭窗口：按设置最小化到系统托盘或退出
+        if ctx.input(|i| i.viewport().close_requested())
+            && self.settings.minimize_to_tray
+            && !self.quitting
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            if !self.hidden_to_tray {
+                self.hidden_to_tray = true;
+                self.push_log("窗口已最小化到系统托盘".to_string());
+            }
+        }
+
+        // 托盘消息：恢复窗口后同步 UI 状态
+        while let Ok(msg) = self.tray_rx.try_recv() {
+            match msg {
+                TrayMsg::Show => {
+                    if self.hidden_to_tray {
+                        self.hidden_to_tray = false;
+                        self.push_log("已从系统托盘恢复窗口".to_string());
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+            }
+        }
+
+        // 检查更新结果
+        while let Ok(res) = self.update_rx.try_recv() {
+            self.update_state = UpdateState::Done(res);
+        }
+
         // 捕获结果（感应中持续更新为最新输入）
         if let Some(target) = self.capture_target {
             let cap = shared().captured.lock().unwrap().take();
@@ -177,9 +230,34 @@ impl eframe::App for App {
             }
         }
 
-        // 顶部栏
+        // 顶部栏：菜单栏 + 标题
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
-            ui.add_space(4.0);
+            ui.add_space(2.0);
+            egui::menu::bar(ui, |ui| {
+                if ui.button("设置").clicked() {
+                    self.show_settings = true;
+                }
+                ui.menu_button("系统工具", |ui| {
+                    for (label, exe) in sys::TOOLS {
+                        if ui.button(label).clicked() {
+                            ui.close_menu();
+                            match sys::launch_tool(exe) {
+                                Ok(()) => {
+                                    self.push_log(format!("启动工具：{}（{}）", label, exe));
+                                }
+                                Err(e) => {
+                                    self.push_log(format!("✘ {}", e));
+                                    self.status = e;
+                                }
+                            }
+                        }
+                    }
+                });
+                if ui.button("关于").clicked() {
+                    self.show_about = true;
+                }
+            });
+            ui.separator();
             ui.horizontal(|ui| {
                 ui.heading("AutoClickKey");
                 ui.label(
@@ -405,6 +483,134 @@ impl eframe::App for App {
             }
         });
 
+        // 设置窗口
+        if self.show_settings {
+            let mut open = true;
+            egui::Window::new("设置")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(320.0);
+                    ui.add_space(4.0);
+                    let mut auto = self.settings.auto_start;
+                    if ui.checkbox(&mut auto, "开机自动启动").changed() {
+                        match sys::set_auto_start(auto) {
+                            Ok(()) => {
+                                self.settings.auto_start = auto;
+                                self.settings.save(&self.settings_path);
+                                self.status = if auto {
+                                    "已开启开机自启".to_string()
+                                } else {
+                                    "已关闭开机自启".to_string()
+                                };
+                                self.push_log(self.status.clone());
+                            }
+                            Err(e) => {
+                                self.status = format!("设置开机自启失败：{}", e);
+                                self.push_log(format!("✘ {}", self.status.clone()));
+                            }
+                        }
+                    }
+                    let mut tray = self.settings.minimize_to_tray;
+                    if ui
+                        .checkbox(&mut tray, "点击关闭按钮时最小化到系统托盘")
+                        .changed()
+                    {
+                        self.settings.minimize_to_tray = tray;
+                        self.settings.save(&self.settings_path);
+                        self.status = if tray {
+                            "关闭窗口将最小化到系统托盘".to_string()
+                        } else {
+                            "关闭窗口将退出程序".to_string()
+                        };
+                        self.push_log(self.status.clone());
+                    }
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "托盘图标位于任务栏右下角：左键单击恢复窗口，右键菜单可显示窗口或退出。",
+                        )
+                        .weak()
+                        .small(),
+                    );
+                });
+            if !open {
+                self.show_settings = false;
+            }
+        }
+
+        // 关于窗口
+        if self.show_about {
+            let mut open = true;
+            egui::Window::new("关于")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new("AutoClickKey").heading());
+                    ui.label(format!("当前版本：v{}", env!("CARGO_PKG_VERSION")));
+                    ui.add_space(6.0);
+                    if ui.link(sys::GITHUB_RELEASES_URL).clicked() {
+                        sys::open_url(sys::GITHUB_RELEASES_URL);
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let checking = matches!(self.update_state, UpdateState::Checking);
+                        if ui
+                            .add_enabled(!checking, egui::Button::new("检查更新"))
+                            .clicked()
+                        {
+                            self.update_state = UpdateState::Checking;
+                            let tx = self.update_tx.clone();
+                            let ctx2 = ctx.clone();
+                            std::thread::spawn(move || {
+                                let res = sys::fetch_latest_release_tag();
+                                let _ = tx.send(res);
+                                ctx2.request_repaint();
+                            });
+                        }
+                        if checking {
+                            ui.spinner();
+                            ui.label("正在检查…");
+                        }
+                    });
+                    match &self.update_state {
+                        UpdateState::Idle | UpdateState::Checking => {}
+                        UpdateState::Done(Ok(tag)) => {
+                            let cur = env!("CARGO_PKG_VERSION");
+                            match sys::compare_versions(tag, cur) {
+                                std::cmp::Ordering::Greater => {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(220, 70, 70),
+                                        format!("发现新版本 {}（当前 v{}）", tag, cur),
+                                    );
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    ui.label(format!("已是最新版本（{}）", tag));
+                                }
+                                std::cmp::Ordering::Less => {
+                                    ui.label(format!("当前 v{} 高于最新发布 {}", cur, tag));
+                                }
+                            };
+                        }
+                        UpdateState::Done(Err(e)) => {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(220, 70, 70),
+                                format!("检查失败：{}", e),
+                            );
+                        }
+                    }
+                });
+            if !open {
+                self.show_about = false;
+            }
+        }
+
         if self.capture_target.is_some() {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
@@ -531,6 +737,13 @@ fn main() -> eframe::Result {
     }
     let next_id = rules.iter().map(|r| r.id).max().unwrap_or(0) + 1;
 
+    let settings_path = exe_dir().join("settings.json");
+    let mut settings = Settings::load(&settings_path);
+    // 以注册表实际状态为准
+    settings.auto_start = sys::is_auto_start();
+    let (tray_tx, tray_rx) = std::sync::mpsc::channel::<TrayMsg>();
+    let (update_tx, update_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+
     let mut app = App {
         rules,
         selected: 0,
@@ -541,6 +754,17 @@ fn main() -> eframe::Result {
         next_id,
         data_path,
         init_done: false,
+        settings,
+        settings_path,
+        show_settings: false,
+        show_about: false,
+        _tray: None,
+        tray_rx,
+        update_state: UpdateState::Idle,
+        update_tx,
+        update_rx,
+        hidden_to_tray: false,
+        quitting: false,
     };
     app.sync();
 
@@ -554,6 +778,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "AutoClickKey",
         options,
-        Box::new(|_cc| Ok(Box::new(app))),
+        Box::new(move |cc| {
+            match sys::create_tray(cc.egui_ctx.clone(), tray_tx) {
+                Ok(t) => app._tray = Some(t),
+                Err(e) => log_line(&format!("✘ 创建系统托盘失败：{}", e)),
+            }
+            Ok(Box::new(app))
+        }),
     )
 }
