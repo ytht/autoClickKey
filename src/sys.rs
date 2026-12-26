@@ -24,6 +24,13 @@ pub struct Settings {
     pub auto_start: bool,
     #[serde(default)]
     pub minimize_to_tray: bool,
+    /// 全局停止快捷键（按下后停止所有正在运行的替换键组或脚本，默认 F12）
+    #[serde(default = "default_global_stop")]
+    pub global_stop_key: String,
+}
+
+fn default_global_stop() -> String {
+    "F12".to_string()
 }
 
 impl Default for Settings {
@@ -31,6 +38,7 @@ impl Default for Settings {
         Self {
             auto_start: false,
             minimize_to_tray: false,
+            global_stop_key: default_global_stop(),
         }
     }
 }
@@ -371,6 +379,30 @@ pub fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
     std::cmp::Ordering::Equal
 }
 
+/// 计算窗口在主屏幕居中时的左上角位置（逻辑点，供 ViewportBuilder::with_position 使用）
+pub fn centered_position(inner_w: f32, inner_h: f32) -> eframe::egui::Pos2 {
+    use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, LOGPIXELSX, ReleaseDC};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN) as f32;
+        let sh = GetSystemMetrics(SM_CYSCREEN) as f32;
+        let hdc = GetDC(None);
+        let mut dpi = 96.0f32;
+        if !hdc.is_invalid() {
+            let d = GetDeviceCaps(Some(hdc), LOGPIXELSX) as f32;
+            if d > 0.0 {
+                dpi = d;
+            }
+            let _ = ReleaseDC(None, hdc);
+        }
+        let scale = dpi / 96.0;
+        eframe::egui::Pos2::new(
+            ((sw / scale - inner_w) / 2.0).max(0.0),
+            ((sh / scale - inner_h) / 2.0).max(0.0),
+        )
+    }
+}
+
 /// 托盘消息（通知 UI 线程窗口已从托盘恢复）
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TrayMsg {
@@ -487,11 +519,14 @@ mod tests {
         let s = Settings {
             auto_start: true,
             minimize_to_tray: true,
+            global_stop_key: "Ctrl+F12".to_string(),
         };
         let json = serde_json::to_string(&s).unwrap();
         let back: Settings = serde_json::from_str(&json).unwrap();
         assert!(back.auto_start && back.minimize_to_tray);
+        assert_eq!(back.global_stop_key, "Ctrl+F12");
         let def: Settings = serde_json::from_str("{}").unwrap();
         assert!(!def.auto_start && !def.minimize_to_tray);
+        assert_eq!(def.global_stop_key, "F12");
     }
 }

@@ -64,6 +64,8 @@ pub struct Shared {
     pub job_tx: Mutex<Option<Sender<u64>>>,
     /// worker 状态 -> 界面
     pub ui_tx: Mutex<Option<Sender<UiMsg>>>,
+    /// 全局停止快捷键（编译后的触发键，独立于各规则终止键）
+    pub global_stop: Mutex<Option<Trigger>>,
     /// 当前按下的修饰键状态
     pub mods: AtomicU32,
     /// 钩子安装失败信息
@@ -83,6 +85,7 @@ pub fn shared() -> &'static Shared {
         stop: AtomicBool::new(false),
         job_tx: Mutex::new(None),
         ui_tx: Mutex::new(None),
+        global_stop: Mutex::new(None),
         mods: AtomicU32::new(0),
         hook_error: Mutex::new(None),
     })
@@ -226,9 +229,31 @@ fn handle_mouse(msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
 
     if s.running.load(Ordering::Relaxed) {
         if let Some(b) = btn {
+            if s
+                .global_stop
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| t.matches_mouse(b))
+            {
+                s.stop.store(true, Ordering::Relaxed);
+                return true;
+            }
             let compiled = s.compiled.lock().unwrap();
             if compiled.iter().any(|c| c.stop.as_ref().is_some_and(|t| t.matches_mouse(b))) {
                 drop(compiled);
+                s.stop.store(true, Ordering::Relaxed);
+                return true;
+            }
+        }
+        if let Some(w) = wheel {
+            if s
+                .global_stop
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|t| t.matches_wheel(w))
+            {
                 s.stop.store(true, Ordering::Relaxed);
                 return true;
             }
@@ -261,6 +286,15 @@ fn handle_mouse(msg: u32, ms: &MSLLHOOKSTRUCT) -> bool {
 
 fn is_stop_key(s: &Shared, vk: u16) -> bool {
     let mods = s.mods.load(Ordering::Relaxed);
+    if s
+        .global_stop
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|t| t.matches_key(vk, mods))
+    {
+        return true;
+    }
     let compiled = s.compiled.lock().unwrap();
     compiled
         .iter()

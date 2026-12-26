@@ -21,6 +21,7 @@ use worker::UiMsg;
 enum CaptureTarget {
     Trigger,
     StopKey,
+    GlobalStop,
 }
 
 /// 检查更新状态
@@ -95,6 +96,12 @@ impl App {
         *s.captured.lock().unwrap() = None;
         self.capture_target = None;
     }
+
+    /// 把全局停止快捷键同步给钩子线程
+    fn apply_global_stop(&self) {
+        let trigger = keys::parse_trigger(&self.settings.global_stop_key);
+        *shared().global_stop.lock().unwrap() = trigger;
+    }
 }
 
 /// 感应输入框：点击激活后持续把最新按键/鼠标事件作为内容，点击本窗口其他位置结束
@@ -141,6 +148,7 @@ impl eframe::App for App {
                 self.data_path.display()
             ));
             self.push_log("提示：点击第一栏或第五栏输入框即可开始感应，随后按键/点击鼠标，最后输入即为内容。".to_string());
+            self.apply_global_stop();
             self.status = "就绪".to_string();
         }
 
@@ -181,26 +189,39 @@ impl eframe::App for App {
         if let Some(target) = self.capture_target {
             let cap = shared().captured.lock().unwrap().take();
             if let Some(name) = cap {
-                let mut changed = false;
-                if let Some(rule) = self.rules.get_mut(self.selected) {
-                    match target {
-                        CaptureTarget::Trigger => {
-                            if rule.trigger != name {
-                                rule.trigger = name.clone();
-                                changed = true;
-                            }
-                        }
-                        CaptureTarget::StopKey => {
-                            if rule.stop_key != name {
-                                rule.stop_key = name.clone();
-                                changed = true;
-                            }
+                match target {
+                    CaptureTarget::GlobalStop => {
+                        if self.settings.global_stop_key != name {
+                            self.settings.global_stop_key = name.clone();
+                            self.settings.save(&self.settings_path);
+                            self.apply_global_stop();
+                            self.push_log(format!("已感应全局停止键：{}", name));
                         }
                     }
-                }
-                if changed {
-                    self.push_log(format!("已感应按键：{}", name));
-                    self.sync();
+                    CaptureTarget::Trigger | CaptureTarget::StopKey => {
+                        let mut changed = false;
+                        if let Some(rule) = self.rules.get_mut(self.selected) {
+                            match target {
+                                CaptureTarget::Trigger => {
+                                    if rule.trigger != name {
+                                        rule.trigger = name.clone();
+                                        changed = true;
+                                    }
+                                }
+                                CaptureTarget::StopKey => {
+                                    if rule.stop_key != name {
+                                        rule.stop_key = name.clone();
+                                        changed = true;
+                                    }
+                                }
+                                CaptureTarget::GlobalStop => {}
+                            }
+                        }
+                        if changed {
+                            self.push_log(format!("已感应按键：{}", name));
+                            self.sync();
+                        }
+                    }
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(30));
@@ -527,6 +548,36 @@ impl eframe::App for App {
                         };
                         self.push_log(self.status.clone());
                     }
+                    ui.add_space(8.0);
+                    ui.label("全局停止快捷键（按下后停止所有正在运行的替换键组或脚本）");
+                    let mut stop_changed = false;
+                    let mut want_capture: Option<CaptureTarget> = None;
+                    let mut want_cancel = false;
+                    let capturing = self.capture_target;
+                    capture_field(
+                        ui,
+                        capturing,
+                        CaptureTarget::GlobalStop,
+                        &mut self.settings.global_stop_key,
+                        "点击后按键感应，默认 F12",
+                        &mut stop_changed,
+                        &mut want_capture,
+                        &mut want_cancel,
+                    );
+                    if stop_changed {
+                        self.settings.save(&self.settings_path);
+                        self.apply_global_stop();
+                        self.push_log(format!(
+                            "全局停止键改为：{}",
+                            self.settings.global_stop_key
+                        ));
+                    }
+                    if want_cancel {
+                        self.cancel_capture();
+                    }
+                    if let Some(t) = want_capture {
+                        self.start_capture(t);
+                    }
                     ui.add_space(6.0);
                     ui.label(
                         egui::RichText::new(
@@ -538,6 +589,9 @@ impl eframe::App for App {
                 });
             if !open {
                 self.show_settings = false;
+                if self.capture_target == Some(CaptureTarget::GlobalStop) {
+                    self.cancel_capture();
+                }
             }
         }
 
@@ -768,10 +822,13 @@ fn main() -> eframe::Result {
     };
     app.sync();
 
+    let win_w = 780.0f32;
+    let win_h = 560.0f32;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([780.0, 560.0])
+            .with_inner_size([win_w, win_h])
             .with_min_inner_size([600.0, 420.0])
+            .with_position(sys::centered_position(win_w, win_h))
             .with_icon(std::sync::Arc::new(icon::make_icon(64))),
         ..Default::default()
     };
