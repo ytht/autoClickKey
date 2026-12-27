@@ -104,7 +104,18 @@ impl App {
     }
 }
 
-/// 感应输入框：点击激活后持续把最新按键/鼠标事件作为内容，点击本窗口其他位置结束
+/// 把颜色调暗一点（用于感应聚焦时的输入框背景）
+fn darken(c: egui::Color32) -> egui::Color32 {
+    egui::Color32::from_rgba_premultiplied(
+        (c.r() as u16 * 80 / 100) as u8,
+        (c.g() as u16 * 80 / 100) as u8,
+        (c.b() as u16 * 80 / 100) as u8,
+        c.a(),
+    )
+}
+
+/// 感应输入框：点击激活后持续把最新按键/鼠标事件作为内容，点击本窗口其他位置结束；
+/// 聚焦（感应中）时不显示文本光标，背景颜色加深
 fn capture_field(
     ui: &mut egui::Ui,
     capturing: Option<CaptureTarget>,
@@ -116,10 +127,19 @@ fn capture_field(
     want_cancel: &mut bool,
 ) {
     ui.horizontal(|ui| {
+        let focused = capturing == Some(target);
+        let bg = if focused {
+            // 聚焦状态：隐藏文本光标
+            ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
+            darken(ui.visuals().extreme_bg_color)
+        } else {
+            ui.visuals().extreme_bg_color
+        };
         let resp = ui.add(
             egui::TextEdit::singleline(text)
                 .desired_width(260.0)
-                .hint_text(hint),
+                .hint_text(hint)
+                .background_color(bg),
         );
         if resp.changed() {
             *changed = true;
